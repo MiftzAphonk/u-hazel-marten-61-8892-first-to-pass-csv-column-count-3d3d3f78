@@ -30,40 +30,53 @@ const name = fs.readdirSync(inDir).find((n) => n.endsWith(".in"));
 const id = name.slice(0, -3);
 const buf = fs.readFileSync(path.join(inDir, name));
 
-// Output: at most 1,048,576 bytes by the rules; grow anyway if ever needed.
-let out = Buffer.alloc(1 << 20);
+// Output bound: a line of L bytes (LF included) emits digits(fields) + 1
+// bytes, and fields <= L, so the emission is at most 2L (worst case the
+// empty line: 1 byte in, "1\n" out). Summed over lines the output never
+// exceeds 2n, so one exact-size unsafe allocation up front removes the
+// per-line capacity check and any growth copy; only the first o bytes are
+// ever written out. (Rules cap the input at 12,000,000 bytes anyway.)
+const n = buf.length;
+const out = Buffer.allocUnsafe(2 * n);
 let o = 0;
 const digits = new Uint8Array(10);
 
 let inQuotes = false;
 let fields = 1;
-const n = buf.length;
 for (let i = 0; i < n; i++) {
   const b = buf[i];
-  if (b === 10) {
-    // LF: emit the count, reset for the next line.
-    let v = fields;
-    let d = 0;
-    do {
-      digits[d++] = 48 + (v % 10);
-      v = (v / 10) | 0;
-    } while (v > 0);
-    if (o + d + 1 > out.length) {
-      const bigger = Buffer.alloc(out.length * 2);
-      out.copy(bigger);
-      out = bigger;
-    }
-    while (d > 0) out[o++] = digits[--d];
-    out[o++] = 10;
-    fields = 1;
-    inQuotes = false;
+  // Fast path: every byte that can matter (LF 10, quote 34, comma 44) is
+  // <= 44, so one comparison skips ordinary text — letters, digits and
+  // all UTF-8 lead/continuation bytes — without the branch chain.
+  if (b > 44) continue;
+  if (b === 44) {
+    if (!inQuotes) fields++;
   } else if (b === 34) {
     // Double-quote: doubled inside quotes is a literal, flag stays on;
     // any other double-quote toggles the flag.
     if (inQuotes && buf[i + 1] === 34) i++;
     else inQuotes = !inQuotes;
-  } else if (b === 44 && !inQuotes) {
-    fields++;
+  } else if (b === 10) {
+    // LF: emit the count, reset for the next line. Small counts (the
+    // overwhelming majority of lines) take a branch instead of the
+    // divide/modulo digit loop.
+    if (fields < 10) {
+      out[o++] = 48 + fields;
+    } else if (fields < 100) {
+      out[o++] = 48 + ((fields / 10) | 0);
+      out[o++] = 48 + (fields % 10);
+    } else {
+      let v = fields;
+      let d = 0;
+      do {
+        digits[d++] = 48 + (v % 10);
+        v = (v / 10) | 0;
+      } while (v > 0);
+      while (d > 0) out[o++] = digits[--d];
+    }
+    out[o++] = 10;
+    fields = 1;
+    inQuotes = false;
   }
 }
 
